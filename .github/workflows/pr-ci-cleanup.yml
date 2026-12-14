@@ -34,7 +34,7 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository
     # Deliberately NOT uid-1000: this job exists to free that pool, so it must
     # never itself queue behind the runs it is here to cancel.
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       # Uses github-script, NOT the gh CLI: this job deliberately runs on the

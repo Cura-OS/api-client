@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   ci:
-    runs-on: [ self-hosted, linux, x64, generic ]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -378,4 +378,3 @@ jobs:
       CURAOS_MEMBER_PATH: frontend/packages/api-client
       CURAOS_MEMBER_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
       CURAOS_SOURCE_SERVICES: ""
-      NPM_CONFIG_REGISTRY: http://100.77.52.131:8081/repository/npm-group/
