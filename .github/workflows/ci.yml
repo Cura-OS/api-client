@@ -378,4 +378,4 @@ jobs:
       CURAOS_MEMBER_PATH: frontend/packages/api-client
       CURAOS_MEMBER_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
       CURAOS_SOURCE_SERVICES: ""
-      NPM_CONFIG_REGISTRY: http://100.77.52.131:8081/repository/npm-group/
+      NPM_CONFIG_REGISTRY: ${{ vars.NEXUS_NPM_GROUP_REGISTRY || 'http://contabo-1.netbird.selfhosted:8081/repository/npm-group/' }}
