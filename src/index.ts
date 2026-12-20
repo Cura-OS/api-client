@@ -86,6 +86,17 @@ export {
 } from './rest/services';
 
 export { CuraQueryProvider, type CuraQueryProviderProps } from './rest/provider';
+export {
+  ScopedQueryClientProvider,
+  createScopedQueryClientManager,
+  disposeQueryClient,
+  queryCacheScopeKey,
+  useScopedQueryClient,
+  type QueryCacheIdentity,
+  type ScopedQueryClientManager,
+  type ScopedQueryClientProviderProps,
+  type ScopedQueryClientSnapshot,
+} from './rest/scoped-query-provider';
 
 // Re-export the TanStack Query primitives consumers most often need so a basic
 // app does not have to add @tanstack/react-query as a direct dependency.
