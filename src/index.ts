@@ -88,9 +88,16 @@ export {
 export { CuraQueryProvider, type CuraQueryProviderProps } from './rest/provider';
 export {
   ScopedQueryClientProvider,
+  createReactiveSessionStore,
+  decodeJwtPayloadClaims,
   disposeQueryClient,
   queryCacheScopeKey,
+  queryIdentityFromSession,
   type QueryCacheIdentity,
+  type QueryCacheSessionLike,
+  type ReactiveSessionStore,
+  type ReactiveSessionStoreOptions,
+  type ResolvedReactiveSession,
   type ScopedQueryClientProviderProps,
 } from './rest/scoped-query-provider';
 

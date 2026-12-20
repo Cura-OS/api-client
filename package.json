@@ -26,7 +26,7 @@
     "@types/react": "19.1.8",
     "@types/react-dom": "19.1.6",
     "happy-dom": "20.10.4",
-    "react": "19.1.0",
+    "react": "19.2.7",
     "react-dom": "19.2.7",
     "typescript": "5.9.3"
   },
@@ -35,6 +35,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./scoped-query": {
+      "types": "./dist/rest/scoped-query-provider.d.ts",
+      "import": "./dist/rest/scoped-query-provider.js",
+      "default": "./dist/rest/scoped-query-provider.js"
     }
   },
   "files": [
@@ -54,7 +59,7 @@
   },
   "scripts": {
     "build": "bun run build:js && bun run build:types",
-    "build:js": "bun build ./src/index.ts --outdir ./dist --target browser --format esm --packages external --production --banner='\"use client\";' --external react --external react-dom --external react/jsx-runtime --external @tanstack/react-query --external @apollo/client --external graphql",
+    "build:js": "bun build ./src/index.ts ./src/rest/scoped-query-provider.tsx --outdir ./dist --root ./src --target browser --format esm --packages external --production --banner='\"use client\";' --external react --external react-dom --external react/jsx-runtime --external @tanstack/react-query --external @apollo/client --external graphql",
     "build:types": "tsc -p tsconfig.build.json",
     "ci": "bun run lint && bun run typecheck && bun run test && bun run build",
     "lint": "oxlint .",

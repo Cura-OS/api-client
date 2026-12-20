@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { Window } from 'happy-dom';
 import { StrictMode, act, useEffect, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -9,23 +9,51 @@ import {
   type QueryClient,
 } from '@tanstack/react-query';
 
-import { ScopedQueryClientProvider, type QueryCacheIdentity } from '../index';
+import {
+  ScopedQueryClientProvider,
+  createReactiveSessionStore,
+  decodeJwtPayloadClaims,
+  queryIdentityFromSession,
+  type QueryCacheIdentity,
+} from '../index';
 
-// Enable React 19 act() support in happy-dom.
-(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+const DOM_GLOBAL_KEYS = [
+  'IS_REACT_ACT_ENVIRONMENT',
+  'window',
+  'document',
+  'HTMLElement',
+  'Node',
+] as const;
 
+const savedGlobals = new Map<string, PropertyDescriptor | undefined>();
 let win: Window;
 let container: HTMLDivElement;
 let root: Root;
 
 beforeAll(() => {
+  for (const key of DOM_GLOBAL_KEYS) {
+    savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+  }
   win = new Window();
   Object.assign(globalThis, {
+    IS_REACT_ACT_ENVIRONMENT: true,
     window: win,
     document: win.document,
     HTMLElement: win.HTMLElement,
     Node: win.Node,
   });
+});
+
+afterAll(() => {
+  win?.close();
+  for (const key of DOM_GLOBAL_KEYS) {
+    const prev = savedGlobals.get(key);
+    if (prev) {
+      Object.defineProperty(globalThis, key, prev);
+    } else {
+      Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });
 
 afterEach(async () => {
@@ -270,5 +298,191 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
 
     expect(text()).toBe('NONE');
     expect(clientB.getQueryData(['hours', 'secret'])).toBeUndefined();
+  });
+
+  test('createReactiveSessionStore rotates QueryClient on admin A -> admin B swap, expiry timer, and logout while outer SessionLock stays locked', async () => {
+    type TestSession = {
+      readonly userId: string | null;
+      readonly tenantId: string | null;
+      readonly roles: readonly string[];
+      readonly source: 'jwt' | 'invalid';
+    };
+
+    const makeJwt = (claims: Record<string, unknown>) => {
+      const h = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+      const p = Buffer.from(JSON.stringify(claims)).toString('base64url');
+      return `${h}.${p}.sig`;
+    };
+
+    let rawToken: string | null = null;
+    const store = createReactiveSessionStore<TestSession>({
+      expiryMarginMs: 25,
+      resolve: () => {
+        const claims = rawToken ? decodeJwtPayloadClaims(rawToken) : null;
+        const expMs = typeof claims?.exp === 'number' ? claims.exp * 1000 : null;
+        if (!claims || (expMs !== null && expMs <= Date.now())) {
+          return {
+            session: { userId: null, tenantId: null, roles: [], source: 'invalid' },
+            expiresAtMs: null,
+          };
+        }
+        return {
+          session: {
+            userId: typeof claims.sub === 'string' ? claims.sub : null,
+            tenantId: typeof claims.tenant_id === 'string' ? claims.tenant_id : null,
+            roles: Array.isArray(claims.roles) ? (claims.roles as string[]) : [],
+            source: 'jwt',
+          },
+          expiresAtMs: expMs,
+        };
+      },
+    });
+
+    const seenClients: QueryClient[] = [];
+    let fetchCount = 0;
+
+    function OuterLock({ children }: { children: ReactNode }) {
+      const [locked, setLocked] = useState(true);
+      return (
+        <div>
+          <span data-lock={locked ? 'LOCKED' : 'UNLOCKED'}>{locked ? 'LOCKED' : 'UNLOCKED'}</span>
+          <button type="button" onClick={() => setLocked(false)}>
+            unlock
+          </button>
+          {children}
+        </div>
+      );
+    }
+
+    function DetailScreen() {
+      const session = store.useSession();
+      const qc = useQueryClient();
+      useEffect(() => {
+        if (!seenClients.includes(qc)) seenClients.push(qc);
+      }, [qc]);
+      const canRead = session.roles.includes('tenant-admin');
+      const query = useQuery({
+        queryKey: ['documents', 'detail', 'doc-1'],
+        enabled: canRead,
+        staleTime: 30_000,
+        retry: false,
+        queryFn: async () => {
+          fetchCount += 1;
+          return { name: `Secret for ${session.tenantId}/${session.userId}` };
+        },
+      });
+      return (
+        <span>
+          {canRead ? (query.data?.name ?? 'LOADING') : 'DENIED'}|roles={session.roles.join(',')}
+        </span>
+      );
+    }
+
+    function ScopedInner() {
+      const session = store.useSession();
+      return (
+        <ScopedQueryClientProvider
+          identity={queryIdentityFromSession(session)}
+          Provider={QueryClientProvider}
+        >
+          <DetailScreen />
+        </ScopedQueryClientProvider>
+      );
+    }
+
+    function AppRoot() {
+      return (
+        <store.Provider>
+          <OuterLock>
+            <ScopedInner />
+          </OuterLock>
+        </store.Provider>
+      );
+    }
+
+    const futureSec = Math.floor(Date.now() / 1000) + 60;
+    rawToken = makeJwt({
+      sub: 'admin-a',
+      tenant_id: 'tenant-a',
+      roles: ['tenant-admin'],
+      exp: futureSec,
+    });
+
+    const { render, text } = mountTree();
+    await render(
+      <StrictMode>
+        <AppRoot />
+      </StrictMode>,
+    );
+    await act(async () => {
+      await flushMacrotask();
+    });
+
+    expect(text()).toContain('LOCKED');
+    expect(text()).toContain('Secret for tenant-a/admin-a');
+    expect(fetchCount).toBe(1);
+    const clientA = seenClients.at(-1)!;
+
+    // Admin A -> Admin B swap on same route & same record ID (doc-1), persistent outer root + lock.
+    rawToken = makeJwt({
+      sub: 'admin-b',
+      tenant_id: 'tenant-b',
+      roles: ['tenant-admin'],
+      exp: futureSec,
+    });
+    await act(async () => {
+      store.refresh();
+      await flushMacrotask();
+    });
+
+    expect(text()).toContain('LOCKED');
+    expect(text()).not.toContain('Secret for tenant-a/admin-a');
+    expect(text()).toContain('Secret for tenant-b/admin-b');
+    expect(fetchCount).toBe(2);
+    const clientB = seenClients.at(-1)!;
+    expect(clientB).not.toBe(clientA);
+    expect(clientA.getQueryData(['documents', 'detail', 'doc-1'])).toBeUndefined();
+
+    // Short-lived JWT expiry: timer fires automatically -> invalidates session, clears cache, lock stays LOCKED.
+    rawToken = makeJwt({
+      sub: 'admin-b',
+      tenant_id: 'tenant-b',
+      roles: ['tenant-admin'],
+      exp: (Date.now() + 60) / 1000,
+    });
+    await act(async () => {
+      store.refresh();
+      await new Promise<void>((resolve) => setTimeout(resolve, 140));
+    });
+
+    expect(text()).toContain('LOCKED');
+    expect(text()).toContain('DENIED|roles=');
+    expect(text()).not.toContain('Secret for tenant-b/admin-b');
+    expect(seenClients.at(-1)).not.toBe(clientB);
+    expect(clientB.getQueryData(['documents', 'detail', 'doc-1'])).toBeUndefined();
+
+    // Re-login then logout clears session and rotates client.
+    rawToken = makeJwt({
+      sub: 'admin-a',
+      tenant_id: 'tenant-a',
+      roles: ['tenant-admin'],
+      exp: futureSec,
+    });
+    await act(async () => {
+      store.refresh();
+      await flushMacrotask();
+    });
+    expect(text()).toContain('Secret for tenant-a/admin-a');
+    const reloginClient = seenClients.at(-1)!;
+
+    rawToken = null;
+    await act(async () => {
+      store.refresh();
+      await flushMacrotask();
+    });
+    expect(text()).toContain('DENIED|roles=');
+    expect(text()).toContain('LOCKED');
+    expect(seenClients.at(-1)).not.toBe(reloginClient);
+    expect(reloginClient.getQueryData(['documents', 'detail', 'doc-1'])).toBeUndefined();
   });
 });

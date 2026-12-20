@@ -19,7 +19,17 @@
  * `Array.prototype.toSorted` for Hermes compatibility in RN 0.76).
  */
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import {
+  createContext,
+  createElement,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentType,
+  type ReactNode,
+} from 'react';
 
 import { createCuraQueryClient } from './query-client';
 
@@ -29,6 +39,222 @@ export interface QueryCacheIdentity {
   readonly roles?: readonly string[] | null;
   readonly permissions?: readonly string[] | null;
   readonly sessionSource?: string | null;
+}
+
+export interface QueryCacheSessionLike {
+  readonly tenantId?: string | null;
+  readonly userId?: string | null;
+  readonly roles?: readonly string[] | null;
+  readonly permissions?: readonly string[] | null;
+  readonly source?: string | null;
+  readonly sessionSource?: string | null;
+}
+
+/**
+ * Convert any CuraOS session object (`{ tenantId, userId, roles, permissions, source }`)
+ * into a `QueryCacheIdentity` preserving all opaque strings byte for byte.
+ */
+export function queryIdentityFromSession(
+  session: QueryCacheSessionLike | null | undefined,
+): QueryCacheIdentity | null {
+  if (session == null) return null;
+  return {
+    tenantId: session.tenantId ?? null,
+    userId: session.userId ?? null,
+    roles: session.roles ?? null,
+    permissions: session.permissions ?? null,
+    sessionSource: session.sessionSource ?? session.source ?? null,
+  };
+}
+
+/**
+ * Decode a JWT payload without verifying the signature (signature verification
+ * happens upstream at the gateway / identity service). Pads base64url strings
+ * safely so unpadded tokens decode in browsers, Node/Bun, and React Native Hermes.
+ */
+export function decodeJwtPayloadClaims(token: string): Record<string, unknown> | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const segment = parts[1];
+  if (!segment) return null;
+  try {
+    const base64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const json = globalThis.atob(padded);
+    const parsed: unknown = JSON.parse(json);
+    return typeof parsed === 'object' && parsed !== null
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_EXPIRY_MARGIN_MS = 50;
+
+export interface ResolvedReactiveSession<TSession> {
+  readonly session: TSession;
+  readonly expiresAtMs?: number | null;
+}
+
+export interface ReactiveSessionStoreOptions<TSession> {
+  readonly resolve: () => ResolvedReactiveSession<TSession>;
+  readonly snapshotKey?: (session: TSession) => string;
+  readonly now?: () => number;
+  readonly expiryMarginMs?: number;
+}
+
+export interface ReactiveSessionStore<TSession> {
+  readonly getSnapshot: () => TSession;
+  readonly refresh: () => TSession;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly Provider: ComponentType<{ readonly children?: ReactNode }>;
+  readonly useSession: () => TSession;
+}
+
+function defaultSessionSnapshotKey(session: unknown): string {
+  if (session !== null && typeof session === 'object') {
+    const s = session as Record<string, unknown>;
+    return JSON.stringify([
+      s.source ?? s.sessionSource ?? null,
+      s.tenantId ?? null,
+      s.userId ?? null,
+      Array.isArray(s.roles) ? s.roles : null,
+      Array.isArray(s.permissions) ? s.permissions : null,
+      s.displayName ?? null,
+    ]);
+  }
+  return JSON.stringify(session);
+}
+
+/**
+ * Create a single reactive session store + React Provider + `useSession` hook
+ * shared by `ScopedQueryClientProvider` and descendant screens.
+ *
+ * Guarantees:
+ * - Same session object reference while resolved claims are unchanged.
+ * - `getSnapshot()` never mutates state silently without notifying listeners.
+ * - Automatic clamped expiry timer with a small margin (`+50ms` default) and
+ *   re-arming if woken early so mounted screens and `ScopedQueryClientProvider`
+ *   drop stale roles/caches as soon as a JWT expires.
+ * - `useSession()` reads the Provider's exact context value (preventing root vs
+ *   screen identity drift) and triggers `refresh()` on mount so an external
+ *   token swap rotates both root and children atomically.
+ */
+export function createReactiveSessionStore<TSession>(
+  options: ReactiveSessionStoreOptions<TSession>,
+): ReactiveSessionStore<TSession> {
+  const {
+    resolve,
+    snapshotKey = defaultSessionSnapshotKey,
+    now = () => Date.now(),
+    expiryMarginMs = DEFAULT_EXPIRY_MARGIN_MS,
+  } = options;
+
+  type Meta = {
+    readonly session: TSession;
+    readonly expiresAtMs: number | null;
+    readonly tick: number;
+  };
+
+  const listeners = new Set<() => void>();
+  let cachedMeta: Meta | null = null;
+  let cachedKey: string | null = null;
+
+  function sync(notify: boolean, forceTick = false): Meta {
+    const resolved = resolve();
+    const nextExpiry =
+      typeof resolved.expiresAtMs === 'number' && Number.isFinite(resolved.expiresAtMs)
+        ? resolved.expiresAtMs
+        : null;
+    const nextKey = snapshotKey(resolved.session);
+    const keyChanged = cachedKey !== nextKey;
+    const expiryChanged = cachedMeta?.expiresAtMs !== nextExpiry;
+    if (cachedMeta === null || keyChanged || expiryChanged || forceTick) {
+      const nextTick = (cachedMeta?.tick ?? 0) + (forceTick ? 1 : 0);
+      cachedMeta = {
+        session: keyChanged || cachedMeta === null ? resolved.session : cachedMeta.session,
+        expiresAtMs: nextExpiry,
+        tick: nextTick,
+      };
+      cachedKey = nextKey;
+      if (notify && (keyChanged || expiryChanged || forceTick)) {
+        for (const listener of listeners) listener();
+      }
+    }
+    return cachedMeta;
+  }
+
+  function subscribe(listener: () => void): () => void {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }
+
+  function getMetaSnapshot(): Meta {
+    if (cachedMeta === null) {
+      sync(false);
+    }
+    return cachedMeta!;
+  }
+
+  function getSnapshot(): TSession {
+    return getMetaSnapshot().session;
+  }
+
+  function refresh(): TSession {
+    return sync(true).session;
+  }
+
+  const SessionContext = createContext<TSession | null>(null);
+
+  function Provider({ children }: { readonly children?: ReactNode }): ReactNode {
+    const { session, expiresAtMs, tick } = useSyncExternalStore(
+      subscribe,
+      getMetaSnapshot,
+      getMetaSnapshot,
+    );
+
+    useEffect(() => {
+      if (expiresAtMs === null) return;
+      const remaining = expiresAtMs - now();
+      if (remaining <= 0) {
+        sync(true);
+        return;
+      }
+      const delay = Math.min(remaining + expiryMarginMs, MAX_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        const after = sync(true);
+        // If woken early (long-lived MAX_TIMEOUT_MS clamp or clock jitter),
+        // bump tick so the effect re-arms cleanly until actual expiry.
+        if (after.expiresAtMs !== null && after.expiresAtMs > now()) {
+          sync(true, true);
+        }
+      }, delay);
+      return () => clearTimeout(timer);
+    }, [expiresAtMs, tick]);
+
+    return createElement(SessionContext.Provider, { value: session }, children);
+  }
+
+  function useSession(): TSession {
+    const fromContext = useContext(SessionContext);
+    const fallback = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+    useEffect(() => {
+      refresh();
+    }, []);
+    return fromContext ?? fallback;
+  }
+
+  return {
+    getSnapshot,
+    refresh,
+    subscribe,
+    Provider,
+    useSession,
+  };
 }
 
 export interface ScopedQueryClientProviderProps {
