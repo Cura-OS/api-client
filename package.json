@@ -36,6 +36,11 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./offline-queue": {
+      "types": "./dist/offline-queue.d.ts",
+      "import": "./dist/offline-queue.js",
+      "default": "./dist/offline-queue.js"
+    },
     "./scoped-query": {
       "types": "./dist/rest/scoped-query-provider.d.ts",
       "import": "./dist/rest/scoped-query-provider.js",
@@ -59,7 +64,7 @@
   },
   "scripts": {
     "build": "bun run build:js && bun run build:types",
-    "build:js": "bun build ./src/index.ts ./src/rest/scoped-query-provider.tsx --outdir ./dist --root ./src --target browser --format esm --packages external --production --banner='\"use client\";' --external react --external react-dom --external react/jsx-runtime --external @tanstack/react-query --external @apollo/client --external graphql",
+    "build:js": "bun build ./src/index.ts ./src/rest/scoped-query-provider.tsx ./src/offline-queue.ts --outdir ./dist --root ./src --target browser --format esm --packages external --production --banner='\"use client\";' --external react --external react-dom --external react/jsx-runtime --external @tanstack/react-query --external @apollo/client --external graphql",
     "build:types": "tsc -p tsconfig.build.json",
     "ci": "bun run lint && bun run typecheck && bun run test && bun run build",
     "lint": "oxlint .",
