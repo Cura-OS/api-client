@@ -342,11 +342,18 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
     let fetchCount = 0;
 
     function OuterLock({ children }: { children: ReactNode }) {
-      const [locked, setLocked] = useState(true);
+      // Mirrors the real SessionLockProvider: starts UNLOCKED (false) so a
+      // remount would silently reset it back to UNLOCKED.
+      const [locked, setLocked] = useState(false);
       return (
         <div>
-          <span data-lock={locked ? 'LOCKED' : 'UNLOCKED'}>{locked ? 'LOCKED' : 'UNLOCKED'}</span>
-          <button type="button" onClick={() => setLocked(false)}>
+          <span data-testid="lock-state" data-lock={locked ? 'LOCKED' : 'UNLOCKED'}>
+            {locked ? 'LOCKED' : 'UNLOCKED'}
+          </span>
+          <button type="button" data-testid="lock-btn" onClick={() => setLocked(true)}>
+            lock
+          </button>
+          <button type="button" data-testid="unlock-btn" onClick={() => setLocked(false)}>
             unlock
           </button>
           {children}
@@ -418,10 +425,19 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
       await flushMacrotask();
     });
 
-    expect(text()).toContain('LOCKED');
+    const lockAttr = () =>
+      container.querySelector('[data-testid="lock-state"]')?.getAttribute('data-lock');
+
+    expect(lockAttr()).toBe('UNLOCKED');
     expect(text()).toContain('Secret for tenant-a/admin-a');
     expect(fetchCount).toBe(1);
     const clientA = seenClients.at(-1)!;
+
+    // Lock the screen before any identity change (matching user idle/background lock).
+    await act(async () => {
+      (container.querySelector('[data-testid="lock-btn"]') as HTMLButtonElement).click();
+    });
+    expect(lockAttr()).toBe('LOCKED');
 
     // Admin A -> Admin B swap on same route & same record ID (doc-1), persistent outer root + lock.
     rawToken = makeJwt({
@@ -435,7 +451,7 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
       await flushMacrotask();
     });
 
-    expect(text()).toContain('LOCKED');
+    expect(lockAttr()).toBe('LOCKED');
     expect(text()).not.toContain('Secret for tenant-a/admin-a');
     expect(text()).toContain('Secret for tenant-b/admin-b');
     expect(fetchCount).toBe(2);
@@ -455,13 +471,13 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 140));
     });
 
-    expect(text()).toContain('LOCKED');
+    expect(lockAttr()).toBe('LOCKED');
     expect(text()).toContain('DENIED|roles=');
     expect(text()).not.toContain('Secret for tenant-b/admin-b');
     expect(seenClients.at(-1)).not.toBe(clientB);
     expect(clientB.getQueryData(['documents', 'detail', 'doc-1'])).toBeUndefined();
 
-    // Re-login then logout clears session and rotates client.
+    // Re-login then logout clears session and rotates client while outer lock stays LOCKED.
     rawToken = makeJwt({
       sub: 'admin-a',
       tenant_id: 'tenant-a',
@@ -472,6 +488,7 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
       store.refresh();
       await flushMacrotask();
     });
+    expect(lockAttr()).toBe('LOCKED');
     expect(text()).toContain('Secret for tenant-a/admin-a');
     const reloginClient = seenClients.at(-1)!;
 
@@ -481,9 +498,69 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
       await flushMacrotask();
     });
     expect(text()).toContain('DENIED|roles=');
-    expect(text()).toContain('LOCKED');
+    expect(lockAttr()).toBe('LOCKED');
     expect(seenClients.at(-1)).not.toBe(reloginClient);
     expect(reloginClient.getQueryData(['documents', 'detail', 'doc-1'])).toBeUndefined();
+  });
+
+  test('control: placing SessionLock INSIDE ScopedQueryClientProvider loses locked state on identity rotation', async () => {
+    function InnerLock() {
+      const [locked, setLocked] = useState(false);
+      return (
+        <div>
+          <span data-testid="inner-lock-state" data-lock={locked ? 'LOCKED' : 'UNLOCKED'}>
+            {locked ? 'LOCKED' : 'UNLOCKED'}
+          </span>
+          <button type="button" data-testid="inner-lock-btn" onClick={() => setLocked(true)}>
+            lock
+          </button>
+        </div>
+      );
+    }
+
+    const { render } = mountTree();
+    await render(
+      <StrictMode>
+        <ScopedQueryClientProvider
+          identity={{
+            tenantId: 'tenant-a',
+            userId: 'admin-a',
+            roles: ['tenant-admin'],
+            sessionSource: 'jwt',
+          }}
+          Provider={QueryClientProvider}
+        >
+          <InnerLock />
+        </ScopedQueryClientProvider>
+      </StrictMode>,
+    );
+
+    const innerLockAttr = () =>
+      container.querySelector('[data-testid="inner-lock-state"]')?.getAttribute('data-lock');
+    expect(innerLockAttr()).toBe('UNLOCKED');
+    await act(async () => {
+      (container.querySelector('[data-testid="inner-lock-btn"]') as HTMLButtonElement).click();
+    });
+    expect(innerLockAttr()).toBe('LOCKED');
+
+    // Identity rotation remounts the subtree inside ScopedQueryClientProvider,
+    // resetting an inner lock back to UNLOCKED (proving why SessionLock MUST sit outside).
+    await render(
+      <StrictMode>
+        <ScopedQueryClientProvider
+          identity={{
+            tenantId: 'tenant-b',
+            userId: 'admin-b',
+            roles: ['tenant-admin'],
+            sessionSource: 'jwt',
+          }}
+          Provider={QueryClientProvider}
+        >
+          <InnerLock />
+        </ScopedQueryClientProvider>
+      </StrictMode>,
+    );
+    expect(innerLockAttr()).toBe('UNLOCKED');
   });
 
   test('expiry timer re-arms when resolve() has clock-skew leeway so stale user is not stuck', async () => {
