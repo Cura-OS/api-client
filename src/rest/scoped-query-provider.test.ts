@@ -99,6 +99,19 @@ describe('queryCacheScopeKey', () => {
   });
 });
 
+describe('createCuraQueryClient cache isolation', () => {
+  test('each createCuraQueryClient() call creates a distinct QueryCache sharing no data', () => {
+    const first = createCuraQueryClient();
+    const second = createCuraQueryClient();
+    expect(first).not.toBe(second);
+    expect(first.getQueryCache()).not.toBe(second.getQueryCache());
+    expect(first.getMutationCache()).not.toBe(second.getMutationCache());
+
+    first.setQueryData(['site', 'detail', 's-1'], { name: 'Tenant A Clinic' });
+    expect(second.getQueryData(['site', 'detail', 's-1'])).toBeUndefined();
+  });
+});
+
 describe('disposeQueryClient', () => {
   test('aborts in-flight queries and clears cached values', async () => {
     const client = createCuraQueryClient();

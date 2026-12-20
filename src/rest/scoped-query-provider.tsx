@@ -4,8 +4,9 @@
  *
  * Computes a deterministic, byte-preserving scope key from the caller's
  * `(tenantId, userId, roles, permissions, sessionSource)` and renders a keyed
- * inner boundary. Whenever any identity field changes, React unmounts the
- * prior boundary and mounts a fresh one with a brand-new `QueryClient`,
+ * inner boundary that always constructs a fresh `QueryClient` (with its own
+ * isolated `QueryCache`) via `createCuraQueryClient()`. Whenever any identity
+ * field changes, React unmounts the prior boundary and mounts a fresh one,
  * clearing warm cache entries and resetting transient child UI state (open
  * drawers, hidden form drafts) in one step.
  *
@@ -22,9 +23,6 @@ import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 
 
 import { createCuraQueryClient } from './query-client';
 
-const DUPLICATE_CLIENT_ERROR =
-  'ScopedQueryClientProvider requires createClient() to return a new QueryClient instance for each identity scope';
-
 export interface QueryCacheIdentity {
   readonly tenantId?: string | null;
   readonly userId?: string | null;
@@ -35,12 +33,6 @@ export interface QueryCacheIdentity {
 
 export interface ScopedQueryClientProviderProps {
   readonly identity: QueryCacheIdentity | null | undefined;
-  /**
-   * Factory creating a fresh `QueryClient` for each identity scope. Must return
-   * a distinct instance on every call; returning an already-issued instance
-   * throws so a singleton cannot expose cached data across scopes.
-   */
-  readonly createClient?: () => QueryClient;
   /**
    * Optional `QueryClientProvider` component. Pass your app's own
    * `QueryClientProvider` when the bundler requires the app's local
@@ -105,23 +97,13 @@ export function disposeQueryClient(client: QueryClient): void {
 }
 
 interface ScopedQueryClientBoundaryProps {
-  readonly committedClients: WeakSet<QueryClient>;
-  readonly createClient: () => QueryClient;
   readonly Provider: ComponentType<{ client: QueryClient; children?: ReactNode }>;
   readonly children?: ReactNode;
 }
 
 function ScopedQueryClientBoundary(props: ScopedQueryClientBoundaryProps): ReactNode {
-  const { committedClients, createClient, Provider, children } = props;
-  const [queryClient] = useState<QueryClient>(() => {
-    const client = createClient();
-    if (committedClients.has(client)) {
-      throw new Error(DUPLICATE_CLIENT_ERROR);
-    }
-    return client;
-  });
-
-  const ownedRef = useRef(false);
+  const { Provider, children } = props;
+  const [queryClient] = useState<QueryClient>(() => createCuraQueryClient());
   const pendingDisposeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -129,46 +111,29 @@ function ScopedQueryClientBoundary(props: ScopedQueryClientBoundaryProps): React
       clearTimeout(pendingDisposeRef.current);
       pendingDisposeRef.current = null;
     }
-    if (!ownedRef.current) {
-      if (committedClients.has(queryClient)) {
-        throw new Error(DUPLICATE_CLIENT_ERROR);
-      }
-      committedClients.add(queryClient);
-      ownedRef.current = true;
-    }
     return () => {
       pendingDisposeRef.current = setTimeout(() => {
         pendingDisposeRef.current = null;
         disposeQueryClient(queryClient);
       }, 0);
     };
-  }, [committedClients, queryClient]);
+  }, [queryClient]);
 
   return <Provider client={queryClient}>{children}</Provider>;
 }
 
 /**
  * Wraps children in a `QueryClientProvider` keyed by `(tenantId, userId, roles,
- * permissions, sessionSource)`. Creates a new `QueryClient` on every identity
- * change and disposes the prior client asynchronously after unmount.
+ * permissions, sessionSource)`. Always constructs a fresh `QueryClient` with a
+ * fresh `QueryCache` via `createCuraQueryClient()` on every identity change and
+ * disposes the prior client asynchronously after unmount.
  */
 export function ScopedQueryClientProvider(props: ScopedQueryClientProviderProps): ReactNode {
-  const {
-    identity,
-    createClient = createCuraQueryClient,
-    Provider = QueryClientProvider,
-    children,
-  } = props;
-  const [committedClients] = useState(() => new WeakSet<QueryClient>());
+  const { identity, Provider = QueryClientProvider, children } = props;
   const scopeKey = queryCacheScopeKey(identity);
 
   return (
-    <ScopedQueryClientBoundary
-      key={scopeKey}
-      committedClients={committedClients}
-      createClient={createClient}
-      Provider={Provider}
-    >
+    <ScopedQueryClientBoundary key={scopeKey} Provider={Provider}>
       {children}
     </ScopedQueryClientBoundary>
   );
