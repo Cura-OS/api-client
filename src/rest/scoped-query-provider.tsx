@@ -1,20 +1,29 @@
 'use client';
 /**
- * Identity-scoped TanStack Query client lifecycle and provider.
+ * Identity-scoped TanStack Query provider.
  *
- * Creates a fresh `QueryClient` whenever the caller's tenant, user, roles,
- * permissions, or session validity changes. Cancels in-flight queries and
- * clears the previous client so late responses or warm cache entries from a
- * prior principal, tenant, or higher role cannot appear under the new identity.
+ * Computes a deterministic, byte-preserving scope key from the caller's
+ * `(tenantId, userId, roles, permissions, sessionSource)` and renders a keyed
+ * inner boundary. Whenever any identity field changes, React unmounts the
+ * prior boundary and mounts a fresh one with a brand-new `QueryClient`,
+ * clearing warm cache entries and resetting transient child UI state (open
+ * drawers, hidden form drafts) in one step.
  *
- * Keying the rendered provider subtree by `providerKey` also resets transient
- * child UI state (open drawers, hidden form drafts) on any identity change.
- * Works in both Next.js (web) and Expo / React Native (zero DOM APIs).
+ * Unmount cleanup (`cancelQueries` + `clear`) is deferred to a macrotask and
+ * cancelled if the same client remounts synchronously under React StrictMode,
+ * so a delayed query started in setup is never cancelled by StrictMode's
+ * dev-only unmount/remount replay.
+ *
+ * Works in both Next.js (web) and Expo / React Native (zero DOM APIs, no
+ * `Array.prototype.toSorted` for Hermes compatibility in RN 0.76).
  */
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, type ComponentType, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 
 import { createCuraQueryClient } from './query-client';
+
+const DUPLICATE_CLIENT_ERROR =
+  'ScopedQueryClientProvider requires createClient() to return a new QueryClient instance for each identity scope';
 
 export interface QueryCacheIdentity {
   readonly tenantId?: string | null;
@@ -24,69 +33,61 @@ export interface QueryCacheIdentity {
   readonly sessionSource?: string | null;
 }
 
-export interface ScopedQueryClientSnapshot {
-  readonly scopeKey: string;
-  readonly providerKey: string;
-  readonly queryClient: QueryClient;
-}
-
-export interface ScopedQueryClientManager {
-  /**
-   * Synchronously resolve the active snapshot for `identity`.
-   * If `identity` changed scope, creates a fresh `QueryClient` immediately and
-   * queues the previous client for disposal via `flushRetired()`.
-   */
-  resolve(identity: QueryCacheIdentity | null | undefined): ScopedQueryClientSnapshot;
-  /** Cancels in-flight queries and clears all retired clients. */
-  flushRetired(): number;
-  /** Cancels in-flight queries and clears retired clients and the active client. */
-  dispose(): void;
-}
-
 export interface ScopedQueryClientProviderProps {
   readonly identity: QueryCacheIdentity | null | undefined;
+  /**
+   * Factory creating a fresh `QueryClient` for each identity scope. Must return
+   * a distinct instance on every call; returning an already-issued instance
+   * throws so a singleton cannot expose cached data across scopes.
+   */
   readonly createClient?: () => QueryClient;
+  /**
+   * Optional `QueryClientProvider` component. Pass your app's own
+   * `QueryClientProvider` when the bundler requires the app's local
+   * `@tanstack/react-query` context instance.
+   */
   readonly Provider?: ComponentType<{ client: QueryClient; children?: ReactNode }>;
   readonly children?: ReactNode;
 }
 
-function normalizeString(value: string | null | undefined): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
+function opaqueString(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
-function normalizeSet(values: readonly string[] | null | undefined): string[] {
+function sortedUniqueStrings(values: readonly string[] | null | undefined): string[] {
   if (!Array.isArray(values) || values.length === 0) return [];
   const unique = new Set<string>();
   for (const item of values) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (trimmed.length > 0) unique.add(trimmed);
+    if (typeof item === 'string' && item.length > 0) unique.add(item);
   }
-  return [...unique].toSorted((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  // oxlint-disable-next-line unicorn/no-array-sort -- Hermes in driver-app (RN 0.76) lacks universal toSorted
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 /**
- * Deterministic, collision-free cache scope key for a session identity.
+ * Deterministic, collision-free cache scope key preserving opaque identifiers
+ * byte for byte (no trimming).
  *
  * - `null` / `undefined` produces `["anonymous"]`.
- * - Any identity with `sessionSource === "invalid"` (case-insensitive)
+ * - Any identity with `sessionSource` equal to `"invalid"` (case-insensitive)
  *   collapses to `["invalid"]` so stale tenant/user/role fields on an invalid
  *   session can never match any valid session scope.
  * - Valid identities encode `[tenantId, userId, sortedRoles, sortedPermissions, sessionSource]`.
  */
 export function queryCacheScopeKey(identity: QueryCacheIdentity | null | undefined): string {
   if (identity == null) return JSON.stringify(['anonymous']);
-  const sessionSource = normalizeString(identity.sessionSource);
+  const sessionSource = opaqueString(identity.sessionSource);
   if (sessionSource !== null && sessionSource.toLowerCase() === 'invalid') {
     return JSON.stringify(['invalid']);
   }
-  const tenantId = normalizeString(identity.tenantId);
-  const userId = normalizeString(identity.userId);
-  const roles = normalizeSet(identity.roles);
-  const permissions = normalizeSet(identity.permissions);
-  return JSON.stringify(['valid', tenantId, userId, roles, permissions, sessionSource]);
+  return JSON.stringify([
+    'valid',
+    opaqueString(identity.tenantId),
+    opaqueString(identity.userId),
+    sortedUniqueStrings(identity.roles),
+    sortedUniqueStrings(identity.permissions),
+    sessionSource,
+  ]);
 }
 
 /**
@@ -103,80 +104,53 @@ export function disposeQueryClient(client: QueryClient): void {
   );
 }
 
-/**
- * Stateful controller managing one active `QueryClient` per session identity.
- * Switching tenant, user, roles, permissions, or session validity creates a new
- * `QueryClient` synchronously and queues the old one for cancellation and clear.
- */
-export function createScopedQueryClientManager(
-  createClient: () => QueryClient = createCuraQueryClient,
-): ScopedQueryClientManager {
-  let current: ScopedQueryClientSnapshot | null = null;
-  let generation = 0;
-  const retired: QueryClient[] = [];
-
-  return {
-    resolve(identity: QueryCacheIdentity | null | undefined): ScopedQueryClientSnapshot {
-      const scopeKey = queryCacheScopeKey(identity);
-      if (current === null || current.scopeKey !== scopeKey) {
-        if (current !== null) retired.push(current.queryClient);
-        generation += 1;
-        current = {
-          scopeKey,
-          providerKey: `${generation}:${scopeKey}`,
-          queryClient: createClient(),
-        };
-      }
-      return current;
-    },
-
-    flushRetired(): number {
-      const count = retired.length;
-      while (retired.length > 0) {
-        const oldClient = retired.shift();
-        if (oldClient) disposeQueryClient(oldClient);
-      }
-      return count;
-    },
-
-    dispose(): void {
-      this.flushRetired();
-      if (current !== null) disposeQueryClient(current.queryClient);
-    },
-  };
+interface ScopedQueryClientBoundaryProps {
+  readonly committedClients: WeakSet<QueryClient>;
+  readonly createClient: () => QueryClient;
+  readonly Provider: ComponentType<{ client: QueryClient; children?: ReactNode }>;
+  readonly children?: ReactNode;
 }
 
-/**
- * React hook returning a fresh `QueryClient` and monotonic `providerKey`
- * whenever tenant, user, roles, permissions, or session validity changes.
- */
-export function useScopedQueryClient(
-  identity: QueryCacheIdentity | null | undefined,
-  createClient: () => QueryClient = createCuraQueryClient,
-): ScopedQueryClientSnapshot {
-  const managerRef = useRef<ScopedQueryClientManager | null>(null);
-  if (managerRef.current === null) {
-    managerRef.current = createScopedQueryClientManager(createClient);
-  }
-  const snapshot = managerRef.current.resolve(identity);
+function ScopedQueryClientBoundary(props: ScopedQueryClientBoundaryProps): ReactNode {
+  const { committedClients, createClient, Provider, children } = props;
+  const [queryClient] = useState<QueryClient>(() => {
+    const client = createClient();
+    if (committedClients.has(client)) {
+      throw new Error(DUPLICATE_CLIENT_ERROR);
+    }
+    return client;
+  });
+
+  const ownedRef = useRef(false);
+  const pendingDisposeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
-    managerRef.current?.flushRetired();
-  }, [snapshot.providerKey]);
-
-  useEffect(() => {
+    if (pendingDisposeRef.current !== null) {
+      clearTimeout(pendingDisposeRef.current);
+      pendingDisposeRef.current = null;
+    }
+    if (!ownedRef.current) {
+      if (committedClients.has(queryClient)) {
+        throw new Error(DUPLICATE_CLIENT_ERROR);
+      }
+      committedClients.add(queryClient);
+      ownedRef.current = true;
+    }
     return () => {
-      managerRef.current?.dispose();
+      pendingDisposeRef.current = setTimeout(() => {
+        pendingDisposeRef.current = null;
+        disposeQueryClient(queryClient);
+      }, 0);
     };
-  }, []);
+  }, [committedClients, queryClient]);
 
-  return snapshot;
+  return <Provider client={queryClient}>{children}</Provider>;
 }
 
 /**
- * Wraps children in a `QueryClientProvider` keyed by `(tenant, user, roles,
- * permissions, sessionSource)`. Pass your app's own `QueryClientProvider` via
- * `Provider` if the bundler needs the app's local react-query context instance.
+ * Wraps children in a `QueryClientProvider` keyed by `(tenantId, userId, roles,
+ * permissions, sessionSource)`. Creates a new `QueryClient` on every identity
+ * change and disposes the prior client asynchronously after unmount.
  */
 export function ScopedQueryClientProvider(props: ScopedQueryClientProviderProps): ReactNode {
   const {
@@ -185,10 +159,17 @@ export function ScopedQueryClientProvider(props: ScopedQueryClientProviderProps)
     Provider = QueryClientProvider,
     children,
   } = props;
-  const { providerKey, queryClient } = useScopedQueryClient(identity, createClient);
+  const [committedClients] = useState(() => new WeakSet<QueryClient>());
+  const scopeKey = queryCacheScopeKey(identity);
+
   return (
-    <Provider key={providerKey} client={queryClient}>
+    <ScopedQueryClientBoundary
+      key={scopeKey}
+      committedClients={committedClients}
+      createClient={createClient}
+      Provider={Provider}
+    >
       {children}
-    </Provider>
+    </ScopedQueryClientBoundary>
   );
 }
