@@ -485,4 +485,53 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
     expect(seenClients.at(-1)).not.toBe(reloginClient);
     expect(reloginClient.getQueryData(['documents', 'detail', 'doc-1'])).toBeUndefined();
   });
+
+  test('expiry timer re-arms when resolve() has clock-skew leeway so stale user is not stuck', async () => {
+    const startMs = Date.now();
+    const expMs = startMs + 80;
+    const leewayMs = 200;
+
+    const store = createReactiveSessionStore<{
+      readonly userId: string | null;
+      readonly source: 'jwt' | 'invalid';
+    }>({
+      expiryMarginMs: 25,
+      resolve: () => {
+        if (Date.now() < expMs + leewayMs) {
+          return {
+            session: { userId: 'user-a', source: 'jwt' },
+            expiresAtMs: expMs,
+          };
+        }
+        return {
+          session: { userId: null, source: 'invalid' },
+          expiresAtMs: null,
+        };
+      },
+    });
+
+    function CurrentUser() {
+      const session = store.useSession();
+      return <span>{session.userId ?? 'INVALID'}</span>;
+    }
+
+    const { render, text } = mountTree();
+    await render(
+      <StrictMode>
+        <store.Provider>
+          <CurrentUser />
+        </store.Provider>
+      </StrictMode>,
+    );
+
+    expect(text()).toBe('user-a');
+
+    // First wake happens at ~105ms (within the 280ms leeway window), so user-a
+    // is still valid; the default 1000ms retry timer must re-arm and clear it.
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_250));
+    });
+
+    expect(text()).toBe('INVALID');
+  });
 });

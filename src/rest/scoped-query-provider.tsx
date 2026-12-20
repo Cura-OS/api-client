@@ -1,6 +1,9 @@
 'use client';
 /**
- * Identity-scoped TanStack Query provider.
+ * Identity-scoped TanStack Query provider (client-only module: because this
+ * file carries the `'use client'` directive, its helpers including
+ * `queryIdentityFromSession` and `decodeJwtPayloadClaims` must be imported from
+ * client components only, never React Server Components).
  *
  * Computes a deterministic, byte-preserving scope key from the caller's
  * `(tenantId, userId, roles, permissions, sessionSource)` and renders a keyed
@@ -67,10 +70,23 @@ export function queryIdentityFromSession(
   };
 }
 
+function decodeBinaryUtf8(binary: string): string {
+  // Percent-encode every byte and decode with decodeURIComponent so multi-byte
+  // UTF-8 claims (Arabic, umlauts, CJK, emoji) decode identically across
+  // browsers, Node/Bun, and React Native Hermes without relying on TextDecoder.
+  let encoded = '';
+  for (let i = 0; i < binary.length; i += 1) {
+    const hex = binary.charCodeAt(i).toString(16).padStart(2, '0');
+    encoded += `%${hex}`;
+  }
+  return decodeURIComponent(encoded);
+}
+
 /**
  * Decode a JWT payload without verifying the signature (signature verification
  * happens upstream at the gateway / identity service). Pads base64url strings
- * safely so unpadded tokens decode in browsers, Node/Bun, and React Native Hermes.
+ * and decodes UTF-8 bytes so unpadded tokens and non-ASCII claims decode safely
+ * in browsers, Node/Bun, and React Native Hermes.
  */
 export function decodeJwtPayloadClaims(token: string): Record<string, unknown> | null {
   const parts = token.split('.');
@@ -80,9 +96,9 @@ export function decodeJwtPayloadClaims(token: string): Record<string, unknown> |
   try {
     const base64 = segment.replace(/-/g, '+').replace(/_/g, '/');
     const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-    const json = globalThis.atob(padded);
+    const json = decodeBinaryUtf8(globalThis.atob(padded));
     const parsed: unknown = JSON.parse(json);
-    return typeof parsed === 'object' && parsed !== null
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : null;
   } catch {
@@ -92,6 +108,7 @@ export function decodeJwtPayloadClaims(token: string): Record<string, unknown> |
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const DEFAULT_EXPIRY_MARGIN_MS = 50;
+const DEFAULT_EXPIRY_RETRY_MS = 1_000;
 
 export interface ResolvedReactiveSession<TSession> {
   readonly session: TSession;
@@ -103,6 +120,7 @@ export interface ReactiveSessionStoreOptions<TSession> {
   readonly snapshotKey?: (session: TSession) => string;
   readonly now?: () => number;
   readonly expiryMarginMs?: number;
+  readonly expiryRetryMs?: number;
 }
 
 export interface ReactiveSessionStore<TSession> {
@@ -114,30 +132,24 @@ export interface ReactiveSessionStore<TSession> {
 }
 
 function defaultSessionSnapshotKey(session: unknown): string {
-  if (session !== null && typeof session === 'object') {
-    const s = session as Record<string, unknown>;
-    return JSON.stringify([
-      s.source ?? s.sessionSource ?? null,
-      s.tenantId ?? null,
-      s.userId ?? null,
-      Array.isArray(s.roles) ? s.roles : null,
-      Array.isArray(s.permissions) ? s.permissions : null,
-      s.displayName ?? null,
-    ]);
-  }
-  return JSON.stringify(session);
+  return JSON.stringify(session) ?? 'undefined';
 }
 
 /**
  * Create a single reactive session store + React Provider + `useSession` hook
  * shared by `ScopedQueryClientProvider` and descendant screens.
  *
+ * Client-only: a module-level store holds singleton state for browser and
+ * native apps and must never be shared across requests on a Next.js server.
+ *
  * Guarantees:
- * - Same session object reference while resolved claims are unchanged.
+ * - Same session object reference while the serialized session is unchanged;
+ *   any changed field (including accessToken, email, or locale) produces a new
+ *   snapshot.
  * - `getSnapshot()` never mutates state silently without notifying listeners.
  * - Automatic clamped expiry timer with a small margin (`+50ms` default) and
- *   re-arming if woken early so mounted screens and `ScopedQueryClientProvider`
- *   drop stale roles/caches as soon as a JWT expires.
+ *   bounded retry (`1000ms` default) whenever `resolve()` still reports an
+ *   expiry after a wake (for example clock-skew leeway or long-lived clamp).
  * - `useSession()` reads the Provider's exact context value (preventing root vs
  *   screen identity drift) and triggers `refresh()` on mount so an external
  *   token swap rotates both root and children atomically.
@@ -150,7 +162,12 @@ export function createReactiveSessionStore<TSession>(
     snapshotKey = defaultSessionSnapshotKey,
     now = () => Date.now(),
     expiryMarginMs = DEFAULT_EXPIRY_MARGIN_MS,
+    expiryRetryMs = DEFAULT_EXPIRY_RETRY_MS,
   } = options;
+  const safeRetryMs = Math.max(
+    10,
+    Number.isFinite(expiryRetryMs) ? expiryRetryMs : DEFAULT_EXPIRY_RETRY_MS,
+  );
 
   type Meta = {
     readonly session: TSession;
@@ -221,15 +238,25 @@ export function createReactiveSessionStore<TSession>(
       if (expiresAtMs === null) return;
       const remaining = expiresAtMs - now();
       if (remaining <= 0) {
-        sync(true);
-        return;
+        const after = sync(true);
+        if (after.expiresAtMs === null) return;
+        // resolve() still returned a session with an expiry (for example clock-skew
+        // leeway): retry after safeRetryMs until expiry clears or unmounts.
+        const retryTimer = setTimeout(() => {
+          const retried = sync(true);
+          if (retried.expiresAtMs !== null) {
+            sync(true, true);
+          }
+        }, safeRetryMs);
+        return () => clearTimeout(retryTimer);
       }
       const delay = Math.min(remaining + expiryMarginMs, MAX_TIMEOUT_MS);
       const timer = setTimeout(() => {
         const after = sync(true);
-        // If woken early (long-lived MAX_TIMEOUT_MS clamp or clock jitter),
-        // bump tick so the effect re-arms cleanly until actual expiry.
-        if (after.expiresAtMs !== null && after.expiresAtMs > now()) {
+        // If resolve() still reports an expiry after waking (long-lived clamp,
+        // clock jitter, or clock-skew leeway), bump tick so the effect re-arms
+        // cleanly until the session actually expires.
+        if (after.expiresAtMs !== null) {
           sync(true, true);
         }
       }, delay);
