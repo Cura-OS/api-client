@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import {
   createOfflineQueue,
+  DEFAULT_SECURE_STORE_MAX_BYTES,
   QueueOwnerMissingError,
+  QueueStorageLimitError,
   queueOwnerFromSession,
   type QueuedAction,
   type QueueOwner,
@@ -211,5 +213,121 @@ describe("offline-queue - every entry belongs to one account", () => {
     expect(queueOwnerFromSession(session)).toEqual(A);
     expect(queueOwnerFromSession({ ...session, userId: null })).toBeNull();
     expect(queueOwnerFromSession({ ...session, source: "invalid" })).toBeNull();
+  });
+});
+
+describe("offline-queue - ordering, corruption safety, retention, and size limit", () => {
+  it("stops flushing later actions for the same account when an earlier action fails transiently (503/401/403)", async () => {
+    for (const status of [503, 401, 403]) {
+      store = {};
+      current = A;
+      saveAs = A;
+      await queue.enqueue("step.one", { seq: 1 });
+      await queue.enqueue("step.two", { seq: 2 });
+      await queue.enqueue("other.account", { seq: 99 }, B);
+
+      const attempted: string[] = [];
+      await queue.flush(async (a) => {
+        attempted.push(a.kind);
+        if (a.kind === "step.one") throw { status };
+      });
+
+      expect(attempted).toEqual(["step.one"]);
+      expect((await queue.read()).map((a) => a.kind)).toEqual([
+        "step.one",
+        "step.two",
+        "other.account",
+      ]);
+    }
+  });
+
+  it("drops a terminal 409 action and continues flushing subsequent actions for the same account", async () => {
+    await queue.enqueue("step.poison", { seq: 1 });
+    await queue.enqueue("step.next", { seq: 2 });
+    const attempted: string[] = [];
+    await queue.flush(async (a) => {
+      attempted.push(a.kind);
+      if (a.kind === "step.poison") throw { status: 409 };
+    });
+    expect(attempted).toEqual(["step.poison", "step.next"]);
+    expect(await queueDepth()).toBe(0);
+  });
+
+  it("quarantines unreadable storage payloads under a second key and reports them instead of silently overwriting", async () => {
+    const reported: string[] = [];
+    const safeQueue = createOfflineQueue({
+      storage: {
+        getItemAsync: async (k) => store[k] ?? null,
+        setItemAsync: async (k, v) => {
+          store[k] = v;
+        },
+      },
+      currentOwner: () => current,
+      ownerForSave: () => saveAs,
+      onCorrupt: (raw) => reported.push(raw),
+    });
+
+    store["curaos-offline-queue"] = "{not-valid-json";
+    await safeQueue.enqueue("pod.delivered", { tripId: "t-1" });
+    expect(reported).toEqual(["{not-valid-json"]);
+    expect(await safeQueue.readCorrupt()).toEqual(["{not-valid-json"]);
+    expect((await safeQueue.read()).map((a) => a.payload.tripId)).toEqual(["t-1"]);
+
+    // A second corruption appends without clobbering the first quarantined snapshot.
+    store["curaos-offline-queue"] = '{"not":"an-array"}';
+    await safeQueue.read();
+    expect(reported).toEqual(["{not-valid-json", '{"not":"an-array"}']);
+    expect(await safeQueue.readCorrupt()).toEqual(["{not-valid-json", '{"not":"an-array"}']);
+  });
+
+  it("enforces maxRetentionMs, purgeExpired, and owner-scoped or full clear on shared devices", async () => {
+    let clock = 1_000_000;
+    const boundedQueue = createOfflineQueue({
+      storage: {
+        getItemAsync: async (k) => store[k] ?? null,
+        setItemAsync: async (k, v) => {
+          store[k] = v;
+        },
+      },
+      currentOwner: () => current,
+      ownerForSave: () => saveAs,
+      maxRetentionMs: 60_000,
+      now: () => clock,
+    });
+
+    await boundedQueue.enqueue("old.a", { seq: 1 }, A);
+    clock += 50_000;
+    await boundedQueue.enqueue("fresh.b", { seq: 2 }, B);
+    clock += 20_000; // old.a is now 70s old (> 60s), fresh.b is 20s old.
+
+    expect((await boundedQueue.read()).map((a) => a.kind)).toEqual(["fresh.b"]);
+
+    await boundedQueue.enqueue("fresh.a", { seq: 3 }, A);
+    await boundedQueue.clear(B);
+    expect((await boundedQueue.read()).map((a) => a.kind)).toEqual(["fresh.a"]);
+
+    await boundedQueue.clear();
+    expect(await boundedQueue.read()).toEqual([]);
+  });
+
+  it("rejects enqueue before writing when the serialized queue exceeds maxStoreBytes (e.g. 2 KB SecureStore limit)", async () => {
+    const cappedQueue = createOfflineQueue({
+      storage: {
+        getItemAsync: async (k) => store[k] ?? null,
+        setItemAsync: async (k, v) => {
+          store[k] = v;
+        },
+      },
+      currentOwner: () => current,
+      ownerForSave: () => saveAs,
+      maxStoreBytes: DEFAULT_SECURE_STORE_MAX_BYTES,
+    });
+
+    await cappedQueue.enqueue("small.ok", { note: "fits" });
+    const hugeNote = "x".repeat(DEFAULT_SECURE_STORE_MAX_BYTES);
+    await expect(cappedQueue.enqueue("too.big", { note: hugeNote })).rejects.toBeInstanceOf(
+      QueueStorageLimitError,
+    );
+    expect((await cappedQueue.read()).map((a) => a.kind)).toEqual(["small.ok"]);
   });
 });
