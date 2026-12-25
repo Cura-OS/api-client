@@ -121,12 +121,13 @@ describe("offline-queue - every entry belongs to one account", () => {
   it("treats the same user id in another tenant as another account", async () => {
     await queue.enqueue("pod.delivered", { tripId: "t-1" });
     let sends = 0;
-    for (const tenantId of ["t-b", null]) {
-      current = { ...A, tenantId };
-      await queue.flush(async () => {
-        sends += 1;
-      });
-    }
+    const send = async () => {
+      sends += 1;
+    };
+    current = { ...A, tenantId: "t-b" };
+    await queue.flush(send);
+    current = { ...A, tenantId: null };
+    await queue.flush(send);
     expect(sends).toBe(0);
     expect(await queueDepth()).toBe(1);
   });
@@ -217,8 +218,9 @@ describe("offline-queue - every entry belongs to one account", () => {
 });
 
 describe("offline-queue - ordering, corruption safety, retention, and size limit", () => {
-  it("stops flushing later actions for the same account when an earlier action fails transiently (503/401/403)", async () => {
-    for (const status of [503, 401, 403]) {
+  it.each([503, 401, 403])(
+    "stops flushing later actions for the same account when an earlier action fails transiently (%i)",
+    async (status) => {
       store = {};
       current = A;
       saveAs = A;
@@ -238,8 +240,8 @@ describe("offline-queue - ordering, corruption safety, retention, and size limit
         "step.two",
         "other.account",
       ]);
-    }
-  });
+    },
+  );
 
   it("drops a terminal 409 action and continues flushing subsequent actions for the same account", async () => {
     await queue.enqueue("step.poison", { seq: 1 });

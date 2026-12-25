@@ -30,6 +30,46 @@ let win: Window;
 let container: HTMLDivElement;
 let root: Root;
 
+function makeJwt(claims: Record<string, unknown>): string {
+  const h = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
+  const p = Buffer.from(JSON.stringify(claims)).toString('base64url');
+  return `${h}.${p}.sig`;
+}
+
+function OuterLock({ children }: { children: ReactNode }) {
+  // Mirrors the real SessionLockProvider: starts UNLOCKED (false) so a
+  // remount would silently reset it back to UNLOCKED.
+  const [locked, setLocked] = useState(false);
+  return (
+    <div>
+      <span data-testid="lock-state" data-lock={locked ? 'LOCKED' : 'UNLOCKED'}>
+        {locked ? 'LOCKED' : 'UNLOCKED'}
+      </span>
+      <button type="button" data-testid="lock-btn" onClick={() => setLocked(true)}>
+        lock
+      </button>
+      <button type="button" data-testid="unlock-btn" onClick={() => setLocked(false)}>
+        unlock
+      </button>
+      {children}
+    </div>
+  );
+}
+
+function InnerLock() {
+  const [locked, setLocked] = useState(false);
+  return (
+    <div>
+      <span data-testid="inner-lock-state" data-lock={locked ? 'LOCKED' : 'UNLOCKED'}>
+        {locked ? 'LOCKED' : 'UNLOCKED'}
+      </span>
+      <button type="button" data-testid="inner-lock-btn" onClick={() => setLocked(true)}>
+        lock
+      </button>
+    </div>
+  );
+}
+
 beforeAll(() => {
   for (const key of DOM_GLOBAL_KEYS) {
     savedGlobals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
@@ -308,12 +348,6 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
       readonly source: 'jwt' | 'invalid';
     };
 
-    const makeJwt = (claims: Record<string, unknown>) => {
-      const h = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString('base64url');
-      const p = Buffer.from(JSON.stringify(claims)).toString('base64url');
-      return `${h}.${p}.sig`;
-    };
-
     let rawToken: string | null = null;
     const store = createReactiveSessionStore<TestSession>({
       expiryMarginMs: 25,
@@ -340,26 +374,6 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
 
     const seenClients: QueryClient[] = [];
     let fetchCount = 0;
-
-    function OuterLock({ children }: { children: ReactNode }) {
-      // Mirrors the real SessionLockProvider: starts UNLOCKED (false) so a
-      // remount would silently reset it back to UNLOCKED.
-      const [locked, setLocked] = useState(false);
-      return (
-        <div>
-          <span data-testid="lock-state" data-lock={locked ? 'LOCKED' : 'UNLOCKED'}>
-            {locked ? 'LOCKED' : 'UNLOCKED'}
-          </span>
-          <button type="button" data-testid="lock-btn" onClick={() => setLocked(true)}>
-            lock
-          </button>
-          <button type="button" data-testid="unlock-btn" onClick={() => setLocked(false)}>
-            unlock
-          </button>
-          {children}
-        </div>
-      );
-    }
 
     function DetailScreen() {
       const session = store.useSession();
@@ -397,16 +411,6 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
       );
     }
 
-    function AppRoot() {
-      return (
-        <store.Provider>
-          <OuterLock>
-            <ScopedInner />
-          </OuterLock>
-        </store.Provider>
-      );
-    }
-
     const futureSec = Math.floor(Date.now() / 1000) + 60;
     rawToken = makeJwt({
       sub: 'admin-a',
@@ -418,7 +422,11 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
     const { render, text } = mountTree();
     await render(
       <StrictMode>
-        <AppRoot />
+        <store.Provider>
+          <OuterLock>
+            <ScopedInner />
+          </OuterLock>
+        </store.Provider>
       </StrictMode>,
     );
     await act(async () => {
@@ -504,20 +512,6 @@ describe('ScopedQueryClientProvider React StrictMode lifecycle', () => {
   });
 
   test('control: placing SessionLock INSIDE ScopedQueryClientProvider loses locked state on identity rotation', async () => {
-    function InnerLock() {
-      const [locked, setLocked] = useState(false);
-      return (
-        <div>
-          <span data-testid="inner-lock-state" data-lock={locked ? 'LOCKED' : 'UNLOCKED'}>
-            {locked ? 'LOCKED' : 'UNLOCKED'}
-          </span>
-          <button type="button" data-testid="inner-lock-btn" onClick={() => setLocked(true)}>
-            lock
-          </button>
-        </div>
-      );
-    }
-
     const { render } = mountTree();
     await render(
       <StrictMode>
