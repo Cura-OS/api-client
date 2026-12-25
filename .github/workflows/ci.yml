@@ -36,7 +36,7 @@ jobs:
           path: curaos-parent
           persist-credentials: false
           clean: true
-          ref: b8bd4ec3d77acbe3c28f8d269e04d67a6d9bb85c
+          ref: e2f6122eecee4007a28be7ec087373f7480fd0ce
           fetch-depth: 1
           submodules: false
       - name: Setup Bun
@@ -370,7 +370,7 @@ jobs:
             bun run "$task" || exit "$?"
           done
     env:
-      CURAOS_PARENT_REVISION: b8bd4ec3d77acbe3c28f8d269e04d67a6d9bb85c
+      CURAOS_PARENT_REVISION: e2f6122eecee4007a28be7ec087373f7480fd0ce
       CURAOS_MEMBER_PATH: frontend/packages/api-client
       CURAOS_MEMBER_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
       CURAOS_SOURCE_SERVICES: ""
