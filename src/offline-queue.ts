@@ -6,7 +6,9 @@ import { useCallback, useEffect, useState } from 'react';
 // so this package needs no native module.
 
 const DEFAULT_STORAGE_KEY = 'curaos-offline-queue';
-const DEFAULT_CORRUPT_SUFFIX = ':corrupt';
+// expo-secure-store accepts only letters, digits, "_", "." and "-" in a key.
+const DEFAULT_CORRUPT_SUFFIX = '.corrupt';
+const DEFAULT_MAX_ATTEMPTS = 8;
 
 /**
  * Typical single-key byte limit for native encrypted key-value stores such as
@@ -29,11 +31,15 @@ export interface QueuedAction {
   readonly kind: string;
   readonly payload: Record<string, unknown>;
   readonly enqueuedAt: number;
+  /** How often the server refused this entry. A lost connection does not count. */
+  readonly attempts?: number;
 }
 
 export interface QueueStatus {
-  /** Entries of the current account. */
+  /** Entries of the current account that will be sent. */
   readonly pending: number;
+  /** Entries of the current account that the server refused too often. Kept, not sent. */
+  readonly setAside: number;
   /** Held entries per other account; `label` is null when the entry has no owner. */
   readonly waiting: ReadonlyArray<{ readonly label: string | null; readonly count: number }>;
 }
@@ -65,7 +71,7 @@ export interface OfflineQueueOptions {
   readonly storageKey?: string;
   /**
    * Secondary key used to quarantine raw unreadable storage payloads before any
-   * subsequent write can overwrite `storageKey`. Defaults to `${storageKey}:corrupt`.
+   * subsequent write can overwrite `storageKey`. Defaults to `${storageKey}.corrupt`.
    */
   readonly corruptStorageKey?: string;
   /** Called whenever `storageKey` holds unreadable or non-array data that was quarantined. */
@@ -84,6 +90,17 @@ export interface OfflineQueueOptions {
    * indefinitely.
    */
   readonly maxRetentionMs?: number;
+  /**
+   * How often the server may refuse an entry before it is set aside, so that it does
+   * not hold back the entries behind it. Defaults to 8.
+   */
+  readonly maxAttempts?: number;
+  /**
+   * Called when `maxRetentionMs` removed entries, so nothing disappears unseen. It gets
+   * counts, and for other accounts on the device the name `status` shows too, never what
+   * was in an entry.
+   */
+  readonly onExpired?: (expired: QueueStatus) => void;
   /** Clock seam for timestamps and retention checks. Defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -107,6 +124,10 @@ export interface OfflineQueue {
    */
   clear(owner?: QueueOwner): Promise<QueuedAction[]>;
   status(queue: readonly QueuedAction[]): QueueStatus;
+  /** The current account's entries that the server refused too often. */
+  readSetAside(): Promise<QueuedAction[]>;
+  /** Let the current account's set aside entries be sent again, in their old place. Returns how many. */
+  retrySetAside(): Promise<number>;
 }
 
 /** Thrown instead of queueing an action nobody can be held to. */
@@ -154,6 +175,16 @@ function sameOwner(a: QueueOwner | null | undefined, b: QueueOwner | null | unde
 // rather than skipping ahead, because later queued actions may depend on the
 // earlier blocked step succeeding first.
 const TERMINAL_STATUSES = new Set([409, 410, 422]);
+// Answers that say nothing about the entry itself: sign in again, or try later.
+const NOT_ABOUT_THE_ENTRY = new Set([401, 403, 408, 429]);
+
+function isRefusal(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  return (
+    typeof status === 'number' && status >= 400 && status < 500 && !NOT_ABOUT_THE_ENTRY.has(status)
+  );
+}
+
 function isTerminal(err: unknown): boolean {
   const status = (err as { status?: unknown } | null)?.status;
   return typeof status === 'number' && TERMINAL_STATUSES.has(status);
@@ -190,8 +221,12 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
     onCorrupt,
     maxStoreBytes,
     maxRetentionMs,
+    maxAttempts = DEFAULT_MAX_ATTEMPTS,
+    onExpired,
     now = Date.now,
   } = options;
+
+  const isSetAside = (action: QueuedAction): boolean => (action.attempts ?? 0) >= maxAttempts;
 
   async function readCorruptSnapshots(): Promise<string[]> {
     const raw = await storage.getItemAsync(corruptStorageKey);
@@ -234,8 +269,36 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
     const active = filterExpired(entries, maxRetentionMs, now());
     if (active.length !== entries.length) {
       await storage.setItemAsync(storageKey, JSON.stringify(active));
+      const left = new Set(active);
+      onExpired?.(statusOf(entries.filter((entry) => !left.has(entry))));
     }
     return active;
+  }
+
+  function statusOf(queue: readonly QueuedAction[]): QueueStatus {
+    const current = currentOwner();
+    let pending = 0;
+    let setAside = 0;
+    const waiting = new Map<string, { label: string | null; count: number }>();
+    for (const action of queue) {
+      const { owner } = action;
+      if (sameOwner(owner, current)) {
+        if (isSetAside(action)) setAside += 1;
+        else pending += 1;
+        continue;
+      }
+      const key = owner ? JSON.stringify([owner.tenantId, owner.userId]) : '';
+      const entry = waiting.get(key) ?? { label: owner?.label ?? null, count: 0 };
+      entry.count += 1;
+      waiting.set(key, entry);
+    }
+    return { pending, setAside, waiting: [...waiting.values()] };
+  }
+
+  // The size with every counter at its longest, so that counting never needs more room.
+  function storedBytes(queue: readonly QueuedAction[]): number {
+    // oxlint-disable-next-line oxc/no-map-spread -- the entries themselves stay as they are
+    return utf8ByteLength(JSON.stringify(queue.map((entry) => ({ ...entry, attempts: maxAttempts }))));
   }
 
   // Serialize every load -> modify -> persist so a concurrent enqueue and flush
@@ -259,8 +322,15 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
       return withLock(async () => {
         const q = await load();
         const fp = fingerprint(kind, payload);
-        if (q.some((a) => sameOwner(a.owner, owner) && fingerprint(a.kind, a.payload) === fp)) {
-          return q;
+        const same = q.find(
+          (a) => sameOwner(a.owner, owner) && fingerprint(a.kind, a.payload) === fp,
+        );
+        if (same && !isSetAside(same)) return q;
+        if (same) {
+          // The person asks for it again.
+          const again = q.map((a) => (a === same ? Object.assign({}, a, { attempts: 0 }) : a));
+          await storage.setItemAsync(storageKey, JSON.stringify(again));
+          return again;
         }
         const ts = now();
         const next: QueuedAction[] = [
@@ -271,11 +341,12 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
             kind,
             payload,
             enqueuedAt: ts,
+            attempts: 0,
           },
         ];
         const serialized = JSON.stringify(next);
         if (maxStoreBytes !== undefined) {
-          const bytes = utf8ByteLength(serialized);
+          const bytes = storedBytes(next);
           if (bytes > maxStoreBytes) {
             throw new QueueStorageLimitError(bytes, maxStoreBytes);
           }
@@ -287,7 +358,8 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
 
     /**
      * Send the entries of the current account in order. A send that RESOLVES or fails
-     * terminally drops the entry. Any non-terminal failure keeps the entry with its
+     * terminally drops the entry. An entry the server refuses `maxAttempts` times is set
+     * aside and no longer holds back the rest. Any other failure keeps the entry with its
      * `id` and stops sending later entries for the same account in this flush so
      * dependent mutations cannot arrive out of order. The account check runs again
      * before every send, because the account can change while an earlier send is in
@@ -303,6 +375,10 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
             kept.push(action);
             continue;
           }
+          if (isSetAside(action)) {
+            kept.push(action);
+            continue;
+          }
           if (haltedOwners.some((owner) => sameOwner(owner, active))) {
             kept.push(action);
             continue;
@@ -310,10 +386,12 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
           try {
             await sender(action);
           } catch (err) {
-            if (!isTerminal(err)) {
-              kept.push(action);
-              if (active) haltedOwners.push(active);
-            }
+            if (isTerminal(err)) continue;
+            const next = isRefusal(err)
+              ? { ...action, attempts: (action.attempts ?? 0) + 1 }
+              : action;
+            kept.push(next);
+            if (active && !isSetAside(next)) haltedOwners.push(active);
           }
         }
         await storage.setItemAsync(storageKey, JSON.stringify(kept));
@@ -345,21 +423,27 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
       });
     },
 
-    status(queue) {
-      const current = currentOwner();
-      let pending = 0;
-      const waiting = new Map<string, { label: string | null; count: number }>();
-      for (const { owner } of queue) {
-        if (sameOwner(owner, current)) {
-          pending += 1;
-          continue;
-        }
-        const key = owner ? JSON.stringify([owner.tenantId, owner.userId]) : '';
-        const entry = waiting.get(key) ?? { label: owner?.label ?? null, count: 0 };
-        entry.count += 1;
-        waiting.set(key, entry);
-      }
-      return { pending, waiting: [...waiting.values()] };
+    status: statusOf,
+
+    readSetAside() {
+      return withLock(async () => {
+        const active = currentOwner();
+        return (await load()).filter((entry) => sameOwner(entry.owner, active) && isSetAside(entry));
+      });
+    },
+
+    retrySetAside() {
+      return withLock(async () => {
+        const active = currentOwner();
+        let count = 0;
+        const next = (await load()).map((entry) => {
+          if (!sameOwner(entry.owner, active) || !isSetAside(entry)) return entry;
+          count += 1;
+          return Object.assign({}, entry, { attempts: 0 });
+        });
+        if (count > 0) await storage.setItemAsync(storageKey, JSON.stringify(next));
+        return count;
+      });
     },
   };
 }
@@ -384,7 +468,7 @@ export function useOfflineQueue(
   ) => Promise<boolean>;
   readonly flush: () => Promise<void>;
 } {
-  const [status, setStatus] = useState<QueueStatus>({ pending: 0, waiting: [] });
+  const [status, setStatus] = useState<QueueStatus>({ pending: 0, setAside: 0, waiting: [] });
   const [refused, setRefused] = useState(false);
   const [corrupt, setCorrupt] = useState(false);
 
