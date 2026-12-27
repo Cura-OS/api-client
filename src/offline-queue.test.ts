@@ -378,6 +378,20 @@ describe("offline-queue - an entry the server always refuses", () => {
     expect(sent).toEqual(ids);
   });
 
+  it("stays with the account that asked, although another one signs in while it waits", async () => {
+    await queue.enqueue("bad", { n: 1 });
+    await flushTimes(queue, 8, refuse(404));
+    current = B;
+    await queue.enqueue("bad", { n: 2 }, B);
+    await flushTimes(queue, 8, refuse(404));
+    current = A;
+    const asked = queue.retrySetAside();
+    current = B;
+    expect(await asked).toBe(1);
+    const status = queue.status(await queue.read());
+    expect([status.pending, status.setAside]).toEqual([0, 1]);
+  });
+
   it("is sent again, once, when the person enters the same thing again", async () => {
     const [first] = await queue.enqueue("bad", { n: 1 });
     await flushTimes(queue, 8, refuse(404));
