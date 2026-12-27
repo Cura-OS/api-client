@@ -192,6 +192,7 @@ describe("offline-queue - every entry belongs to one account", () => {
     current = B;
     expect(queue.status(entries)).toEqual({
       pending: 1,
+      setAside: 0,
       waiting: [
         { label: null, count: 1 },
         { label: "Amal", count: 2 },
@@ -334,70 +335,123 @@ describe("offline-queue - ordering, corruption safety, retention, and size limit
   });
 });
 
-const refuse = (status: number) => async (action: QueuedAction) => {
-  if (action.kind === "bad") throw Object.assign(new Error("refused"), { status });
-};
-const flushTimes = async (q: typeof queue, times: number, sender: (a: QueuedAction) => Promise<void>) => {
-  if (times === 0) return;
-  await q.flush(sender);
-  await flushTimes(q, times - 1, sender);
-};
-
 describe("offline-queue - an entry the server always refuses", () => {
   it("is set aside after eight refusals, and the entries behind it go out", async () => {
     await queue.enqueue("bad", { n: 1 });
     await queue.enqueue("punch", { n: 2 });
     await flushTimes(queue, 7, refuse(400));
-    expect(await queueDepth()).toBe(2);
-    expect(await queue.readSetAside()).toEqual([]);
+    expect(queue.status(await queue.read())).toEqual({ pending: 2, setAside: 0, waiting: [] });
     await flushTimes(queue, 1, refuse(400));
-    expect(await queueDepth()).toBe(0);
-    expect((await queue.readSetAside()).map((a) => [a.kind, a.payload, a.attempts])).toEqual([["bad", { n: 1 }, 8]]);
-  });
-
-  it("a lost connection, a new sign-in or a busy server never sets anything aside", async () => {
-    await queue.enqueue("bad", { n: 1 });
-    await flushTimes(queue, 10, async () => {
-      throw new Error("offline");
-    });
-    await [0, 401, 403, 408, 429, 500, 503].reduce(
-      (previous, status) => previous.then(() => flushTimes(queue, 9, refuse(status))),
-      Promise.resolve(),
-    );
-    expect(await queueDepth()).toBe(1);
-    expect(await queue.readSetAside()).toEqual([]);
-  });
-
-  it("can be sent again with the same id, and only by its own account", async () => {
-    await queue.enqueue("bad", { n: 1 });
-    const id = (await queue.read())[0]!.id;
-    await flushTimes(queue, 8, refuse(404));
-    current = B;
-    expect(await queue.readSetAside()).toEqual([]);
-    expect(await queue.retrySetAside()).toEqual([]);
-    current = A;
-    expect((await queue.retrySetAside()).map((a) => a.id)).toEqual([id]);
-    expect(await queue.readSetAside()).toEqual([]);
+    expect(queue.status(await queue.read())).toEqual({ pending: 0, setAside: 1, waiting: [] });
+    expect((await queue.readSetAside()).map((a) => [a.kind, a.payload])).toEqual([["bad", { n: 1 }]]);
     const sent: string[] = [];
     await queue.flush(async (a) => {
       sent.push(a.id);
     });
-    expect(sent).toEqual([id]);
+    expect(sent).toEqual([]);
   });
 
-  it("goes with the account when its entries are cleared", async () => {
+  it("a lost connection, a new sign-in or a busy server never sets anything aside", async () => {
     await queue.enqueue("bad", { n: 1 });
-    await flushTimes(queue, 8, refuse(400));
-    await queue.clear(B);
-    expect(await queue.readSetAside()).toHaveLength(1);
-    await queue.clear(A);
-    expect(await queue.readSetAside()).toEqual([]);
+    await flushTimes(queue, 7, refuse(400));
+    await [undefined, 0, 401, 403, 408, 429, 500, 503].reduce(
+      (previous, status) => previous.then(() => flushTimes(queue, 9, refuse(status))),
+      Promise.resolve(),
+    );
+    expect(queue.status(await queue.read())).toEqual({ pending: 1, setAside: 0, waiting: [] });
   });
 
-  it("stays in the queue when there is no room to set it aside, and says what expired", async () => {
+  it("can be sent again with the same id and in its old place, only by its own account", async () => {
+    await queue.enqueue("bad", { n: 1 });
+    await flushTimes(queue, 8, refuse(404));
+    await queue.enqueue("punch", { n: 2 });
+    const ids = (await queue.read()).map((a) => a.id);
+    current = B;
+    expect(await queue.readSetAside()).toEqual([]);
+    expect(await queue.retrySetAside()).toBe(0);
+    current = A;
+    expect(await queue.retrySetAside()).toBe(1);
+    const sent: string[] = [];
+    await queue.flush(async (a) => {
+      sent.push(a.id);
+    });
+    expect(sent).toEqual(ids);
+  });
+
+  it("is sent again, once, when the person enters the same thing again", async () => {
+    const [first] = await queue.enqueue("bad", { n: 1 });
+    await flushTimes(queue, 8, refuse(404));
+    const again = await queue.enqueue("bad", { n: 1 });
+    expect(again.map((a) => a.id)).toEqual([first!.id]);
+    expect(queue.status(again).pending).toBe(1);
+  });
+
+  it("an interrupted write leaves the entry once, before or after it", async () => {
+    let fail: "before" | "after" | null = null;
+    const shaky = createOfflineQueue({
+      storage: {
+        getItemAsync: async (k) => store[k] ?? null,
+        setItemAsync: async (k, v) => {
+          if (fail === "before") throw new Error("killed");
+          store[k] = v;
+          if (fail === "after") throw new Error("killed");
+        },
+      },
+      currentOwner: () => current,
+      ownerForSave: () => saveAs,
+    });
+    await shaky.enqueue("bad", { n: 1 });
+    await flushTimes(shaky, 7, refuse(400));
+    fail = "before";
+    await expect(shaky.flush(refuse(400))).rejects.toThrow("killed");
+    fail = null;
+    expect(shaky.status(await shaky.read())).toMatchObject({ pending: 1, setAside: 0 });
+    fail = "after";
+    await expect(shaky.flush(refuse(400))).rejects.toThrow("killed");
+    fail = null;
+    expect(shaky.status(await shaky.read())).toMatchObject({ pending: 0, setAside: 1 });
+    expect(await shaky.retrySetAside()).toBe(1);
+    expect(await shaky.read()).toHaveLength(1);
+  });
+
+  it("counting never outgrows the phone store, and every key is one it accepts", async () => {
+    const strict = createOfflineQueue({
+      storage: {
+        getItemAsync: async (k) => {
+          expect(k).toMatch(/^[\w.-]+$/);
+          return store[k] ?? null;
+        },
+        setItemAsync: async (k, v) => {
+          expect(k).toMatch(/^[\w.-]+$/);
+          expect(new TextEncoder().encode(v).byteLength).toBeLessThanOrEqual(DEFAULT_SECURE_STORE_MAX_BYTES);
+          store[k] = v;
+        },
+      },
+      currentOwner: () => current,
+      ownerForSave: () => saveAs,
+      maxStoreBytes: DEFAULT_SECURE_STORE_MAX_BYTES,
+      maxAttempts: 12,
+    });
+    const fill = async (length: number): Promise<void> => {
+      try {
+        await strict.enqueue("bad", { text: "x".repeat(length) });
+      } catch (err) {
+        if (!(err instanceof QueueStorageLimitError)) throw err;
+        await fill(length - 1);
+      }
+    };
+    await fill(DEFAULT_SECURE_STORE_MAX_BYTES);
+    await flushTimes(strict, 12, refuse(400));
+    expect(await strict.readSetAside()).toHaveLength(1);
+    store["curaos-offline-queue"] = "{broken";
+    expect(await strict.read()).toEqual([]);
+    expect(await strict.readCorrupt()).toEqual(["{broken"]);
+  });
+
+  it("goes with its account when cleared, and expiry is told in numbers only", async () => {
     let time = 1_000;
-    const expired: string[] = [];
-    const small = createOfflineQueue({
+    const expired: unknown[] = [];
+    const aging = createOfflineQueue({
       storage: {
         getItemAsync: async (k) => store[k] ?? null,
         setItemAsync: async (k, v) => {
@@ -406,20 +460,35 @@ describe("offline-queue - an entry the server always refuses", () => {
       },
       currentOwner: () => current,
       ownerForSave: () => saveAs,
-      maxStoreBytes: 260,
       maxRetentionMs: 500,
-      onExpired: (entries) => expired.push(...entries.map((e) => e.kind)),
+      onExpired: (status) => expired.push(status),
       now: () => time,
     });
-    await small.enqueue("bad", { n: 1 });
-    await flushTimes(small, 8, refuse(400));
-    await small.enqueue("bad", { n: 2 });
-    await flushTimes(small, 9, refuse(400));
-    expect((await small.readSetAside()).map((a) => a.payload)).toEqual([{ n: 1 }]);
-    expect((await small.read()).map((a) => a.payload)).toEqual([{ n: 2 }]);
+    await aging.enqueue("bad", { n: 1 });
+    await flushTimes(aging, 8, refuse(400));
+    await aging.clear(B);
+    expect(await aging.readSetAside()).toHaveLength(1);
+    await aging.enqueue("proof", { n: 2 }, B);
     time = 2_000;
-    expect(await small.read()).toEqual([]);
-    expect(await small.readSetAside()).toEqual([]);
-    expect(expired).toEqual(["bad", "bad"]);
+    expect(await aging.read()).toEqual([]);
+    expect(expired).toEqual([{ pending: 0, setAside: 1, waiting: [{ label: "Basem", count: 1 }] }]);
+    await aging.enqueue("bad", { n: 1 });
+    await flushTimes(aging, 8, refuse(400));
+    await aging.clear(A);
+    expect(await aging.readSetAside()).toEqual([]);
   });
 });
+
+const refuse = (status: number | undefined) => async (action: QueuedAction) => {
+  if (action.kind === "bad") throw Object.assign(new Error("refused"), { status });
+};
+
+async function flushTimes(
+  target: typeof queue,
+  times: number,
+  sender: (action: QueuedAction) => Promise<void>,
+): Promise<void> {
+  if (times === 0) return;
+  await target.flush(sender);
+  await flushTimes(target, times - 1, sender);
+}
