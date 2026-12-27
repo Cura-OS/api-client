@@ -96,8 +96,9 @@ export interface OfflineQueueOptions {
    */
   readonly maxAttempts?: number;
   /**
-   * Called when `maxRetentionMs` removed entries, so nothing disappears unseen. Counts
-   * only: an entry of another account on the same device is not shown to this one.
+   * Called when `maxRetentionMs` removed entries, so nothing disappears unseen. It gets
+   * counts, and for other accounts on the device the name `status` shows too, never what
+   * was in an entry.
    */
   readonly onExpired?: (expired: QueueStatus) => void;
   /** Clock seam for timestamps and retention checks. Defaults to `Date.now`. */
