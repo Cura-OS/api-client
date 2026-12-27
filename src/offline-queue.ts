@@ -6,6 +6,7 @@ import { useCallback, useEffect, useState } from 'react';
 // so this package needs no native module.
 
 const DEFAULT_STORAGE_KEY = 'curaos-offline-queue';
+const DEFAULT_MAX_ATTEMPTS = 8;
 const DEFAULT_CORRUPT_SUFFIX = ':corrupt';
 
 /**
@@ -29,6 +30,8 @@ export interface QueuedAction {
   readonly kind: string;
   readonly payload: Record<string, unknown>;
   readonly enqueuedAt: number;
+  /** How often the server refused this entry. A lost connection does not count. */
+  readonly attempts?: number;
 }
 
 export interface QueueStatus {
@@ -84,6 +87,13 @@ export interface OfflineQueueOptions {
    * indefinitely.
    */
   readonly maxRetentionMs?: number;
+  /**
+   * How often the server may refuse an entry before it is set aside, so that it does
+   * not hold back the entries behind it. Defaults to 8.
+   */
+  readonly maxAttempts?: number;
+  /** Called with the entries that `maxRetentionMs` removed, so nothing disappears unseen. */
+  readonly onExpired?: (entries: readonly QueuedAction[]) => void;
   /** Clock seam for timestamps and retention checks. Defaults to `Date.now`. */
   readonly now?: () => number;
 }
@@ -107,6 +117,10 @@ export interface OfflineQueue {
    */
   clear(owner?: QueueOwner): Promise<QueuedAction[]>;
   status(queue: readonly QueuedAction[]): QueueStatus;
+  /** The current account's entries that the server refused too often. They are kept, not sent. */
+  readSetAside(): Promise<QueuedAction[]>;
+  /** Put the current account's set aside entries back at the end of the queue. */
+  retrySetAside(): Promise<QueuedAction[]>;
 }
 
 /** Thrown instead of queueing an action nobody can be held to. */
@@ -154,6 +168,16 @@ function sameOwner(a: QueueOwner | null | undefined, b: QueueOwner | null | unde
 // rather than skipping ahead, because later queued actions may depend on the
 // earlier blocked step succeeding first.
 const TERMINAL_STATUSES = new Set([409, 410, 422]);
+// Answers that say nothing about the entry itself: sign in again, or try later.
+const NOT_ABOUT_THE_ENTRY = new Set([401, 403, 408, 429]);
+
+function isRefusal(err: unknown): boolean {
+  const status = (err as { status?: unknown } | null)?.status;
+  return (
+    typeof status === 'number' && status >= 400 && status < 500 && !NOT_ABOUT_THE_ENTRY.has(status)
+  );
+}
+
 function isTerminal(err: unknown): boolean {
   const status = (err as { status?: unknown } | null)?.status;
   return typeof status === 'number' && TERMINAL_STATUSES.has(status);
@@ -190,8 +214,11 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
     onCorrupt,
     maxStoreBytes,
     maxRetentionMs,
+    maxAttempts = DEFAULT_MAX_ATTEMPTS,
+    onExpired,
     now = Date.now,
   } = options;
+  const setAsideKey = `${storageKey}:set-aside`;
 
   async function readCorruptSnapshots(): Promise<string[]> {
     const raw = await storage.getItemAsync(corruptStorageKey);
@@ -216,8 +243,8 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
     onCorrupt?.(raw, error);
   }
 
-  async function load(): Promise<QueuedAction[]> {
-    const raw = await storage.getItemAsync(storageKey);
+  async function load(key = storageKey): Promise<QueuedAction[]> {
+    const raw = await storage.getItemAsync(key);
     if (!raw) return [];
     let parsed: unknown;
     try {
@@ -233,9 +260,24 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
     const entries = parsed as QueuedAction[];
     const active = filterExpired(entries, maxRetentionMs, now());
     if (active.length !== entries.length) {
-      await storage.setItemAsync(storageKey, JSON.stringify(active));
+      await storage.setItemAsync(key, JSON.stringify(active));
+      onExpired?.(entries.filter((entry) => !active.includes(entry)));
     }
     return active;
+  }
+
+  function fits(serialized: string): boolean {
+    return maxStoreBytes === undefined || utf8ByteLength(serialized) <= maxStoreBytes;
+  }
+
+  // Written before the entry leaves the queue: a crash in between leaves it twice, never lost.
+  // False when there is no room; the entry then stays where it is.
+  async function setAside(action: QueuedAction): Promise<boolean> {
+    const others = (await load(setAsideKey)).filter((entry) => entry.id !== action.id);
+    const serialized = JSON.stringify([...others, action]);
+    if (!fits(serialized)) return false;
+    await storage.setItemAsync(setAsideKey, serialized);
+    return true;
   }
 
   // Serialize every load -> modify -> persist so a concurrent enqueue and flush
@@ -287,7 +329,8 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
 
     /**
      * Send the entries of the current account in order. A send that RESOLVES or fails
-     * terminally drops the entry. Any non-terminal failure keeps the entry with its
+     * terminally drops the entry. An entry the server refuses `maxAttempts` times is set
+     * aside and no longer holds back the rest. Any other failure keeps the entry with its
      * `id` and stops sending later entries for the same account in this flush so
      * dependent mutations cannot arrive out of order. The account check runs again
      * before every send, because the account can change while an earlier send is in
@@ -310,10 +353,13 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
           try {
             await sender(action);
           } catch (err) {
-            if (!isTerminal(err)) {
-              kept.push(action);
-              if (active) haltedOwners.push(active);
-            }
+            if (isTerminal(err)) continue;
+            const refused = isRefusal(err)
+              ? { ...action, attempts: (action.attempts ?? 0) + 1 }
+              : action;
+            if ((refused.attempts ?? 0) >= maxAttempts && (await setAside(refused))) continue;
+            kept.push(refused);
+            if (active) haltedOwners.push(active);
           }
         }
         await storage.setItemAsync(storageKey, JSON.stringify(kept));
@@ -321,9 +367,41 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
       });
     },
 
-    read: () => withLock(load),
+    read: () => withLock(() => load()),
 
     readCorrupt: () => withLock(readCorruptSnapshots),
+
+    readSetAside() {
+      return withLock(async () => {
+        const active = currentOwner();
+        return (await load(setAsideKey)).filter((entry) => sameOwner(entry.owner, active));
+      });
+    },
+
+    retrySetAside() {
+      return withLock(async () => {
+        const active = currentOwner();
+        const aside = await load(setAsideKey);
+        const again = aside.filter((entry) => sameOwner(entry.owner, active));
+        const queued = await load();
+        if (again.length === 0) return queued;
+        const ids = new Set(again.map((entry) => entry.id));
+        const next = [
+          ...queued.filter((entry) => !ids.has(entry.id)),
+          ...again.map(({ attempts: _refusals, ...entry }) => entry),
+        ];
+        const serialized = JSON.stringify(next);
+        if (maxStoreBytes !== undefined && !fits(serialized)) {
+          throw new QueueStorageLimitError(utf8ByteLength(serialized), maxStoreBytes);
+        }
+        await storage.setItemAsync(storageKey, serialized);
+        await storage.setItemAsync(
+          setAsideKey,
+          JSON.stringify(aside.filter((entry) => !ids.has(entry.id))),
+        );
+        return next;
+      });
+    },
 
     purgeExpired(maxAgeMs, nowMs = now()) {
       return withLock(async () => {
@@ -337,8 +415,11 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
       return withLock(async () => {
         if (!owner) {
           await storage.setItemAsync(storageKey, JSON.stringify([]));
+          await storage.setItemAsync(setAsideKey, JSON.stringify([]));
           return [];
         }
+        const aside = (await load(setAsideKey)).filter((entry) => !sameOwner(entry.owner, owner));
+        await storage.setItemAsync(setAsideKey, JSON.stringify(aside));
         const remaining = (await load()).filter((entry) => !sameOwner(entry.owner, owner));
         await storage.setItemAsync(storageKey, JSON.stringify(remaining));
         return remaining;
