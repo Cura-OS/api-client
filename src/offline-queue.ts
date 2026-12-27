@@ -433,8 +433,9 @@ export function createOfflineQueue(options: OfflineQueueOptions): OfflineQueue {
     },
 
     retrySetAside() {
+      // Read before waiting for the lock: another account may be signed in by the time it is free.
+      const active = currentOwner();
       return withLock(async () => {
-        const active = currentOwner();
         let count = 0;
         const next = (await load()).map((entry) => {
           if (!sameOwner(entry.owner, active) || !isSetAside(entry)) return entry;
