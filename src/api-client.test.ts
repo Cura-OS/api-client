@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { onlineManager } from '@tanstack/react-query';
 
 import {
   DEFAULT_GRAPHQL_URL,
@@ -53,6 +54,28 @@ describe('REST data plane', () => {
     const qc = createCuraQueryClient();
     expect(qc.getDefaultOptions().queries?.refetchOnWindowFocus).toBe(false);
     expect(qc.getDefaultOptions().queries?.retry).toBe(1);
+  });
+
+  test('a write without a connection fails at once and is not sent later', async () => {
+    const qc = createCuraQueryClient();
+    let sent = 0;
+    onlineManager.setOnline(false);
+    try {
+      const write = qc.getMutationCache().build(qc, {
+        mutationFn: () => {
+          sent += 1;
+          return Promise.reject(new Error('no connection'));
+        },
+      });
+      // Not awaited: a write that waits for the connection would never settle here.
+      void write.execute(undefined).catch(() => {});
+      await Bun.sleep(10);
+      expect([write.state.status, write.state.isPaused, sent]).toEqual(['error', false, 1]);
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await qc.resumePausedMutations();
+    expect(sent).toBe(1);
   });
 
   test('configureRestClients points every client at the base URL', () => {
