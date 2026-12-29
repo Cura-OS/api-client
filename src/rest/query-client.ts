@@ -23,6 +23,8 @@ export const defaultQueryClientConfig: QueryClientConfig = {
     },
     mutations: {
       retry: 0,
+      // Without a connection a write fails now. The default would hold it back and send it unseen, hours later.
+      networkMode: 'always',
     },
   },
 };
